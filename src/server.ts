@@ -1,9 +1,18 @@
 import { SQL } from "bun";
+import { createHash, timingSafeEqual } from "node:crypto";
 import service from "./service.ts";
 
 // 单个文件上限 10MB，总容量上限 2GB（Prisma 免费档的数据库存储）
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const CAP_BYTES = 2147483648;
+
+// 管理员密码只存 SHA-256 摘要（密码是 24 位随机串），上传和删除要带上密码
+const ADMIN_HASH = Buffer.from("7ebb6dd5e8eb4c549795e6d408ff68a61218029201a1ba264091ae645864f47a", "hex");
+
+function isAdmin(req: Request): boolean {
+  const password = req.headers.get("x-admin-password") ?? "";
+  return timingSafeEqual(createHash("sha256").update(password).digest(), ADMIN_HASH);
+}
 
 // ---- 数据库连接（懒加载：服务启动时不强制连库，首次访问数据库时才建连接）----
 
@@ -241,19 +250,32 @@ const HOME_PAGE = `<!DOCTYPE html>
   button:hover { background: #f3f4f6; }
   button.danger { color: #dc2626; border-color: #fecaca; }
   .empty { color: #9ca3af; text-align: center; padding: 24px 0; font-size: 14px; }
+  [hidden] { display: none !important; }
+  .admin { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; font-size: 14px; }
+  .admin input { flex: 1; min-width: 0; border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 10px; font-size: 14px; }
+  body:not(.is-admin) button.danger { display: none; }
   .foot { color: #9ca3af; font-size: 12px; margin-top: 24px; text-align: center; }
 </style>
 </head>
 <body>
 <h1>📁 文件快传</h1>
-<p class="sub">上传文件，得到一个分享链接，发给别人就能下载。单个文件不超过 10MB。</p>
+<p class="sub">任何人都可以下载；上传和删除需要管理员密码。单个文件不超过 10MB。</p>
 
 <div class="storage">
   <span id="storageText">正在读取存储用量…</span>
   <div class="bar"><div id="storageBar"></div></div>
 </div>
 
-<div class="drop" id="drop">
+<form class="admin" id="loginForm">
+  <input type="password" id="password" placeholder="管理员密码" autocomplete="current-password">
+  <button type="submit">管理员登录</button>
+</form>
+<div class="admin" id="adminBar" hidden>
+  <span>已用管理员身份登录</span>
+  <button type="button" id="logout">退出</button>
+</div>
+
+<div class="drop" id="drop" hidden>
   <p class="big">把文件拖到这里，或者点一下选择文件</p>
   <p class="small">单个文件不超过 10MB</p>
   <input type="file" id="picker" hidden>
@@ -285,6 +307,46 @@ function showMsg(text, ok) {
   msg.className = ok ? "ok" : "";
 }
 
+// 密码只留在本标签页，关掉就没了
+let password = "";
+
+function setAdmin(value) {
+  password = value;
+  if (value) sessionStorage.setItem("adminPassword", value);
+  else sessionStorage.removeItem("adminPassword");
+  document.body.classList.toggle("is-admin", !!value);
+  drop.hidden = !value;
+  $("adminBar").hidden = !value;
+  $("loginForm").hidden = !!value;
+}
+function authHeaders() {
+  return { "X-Admin-Password": encodeURIComponent(password) };
+}
+async function login(value, silent) {
+  try {
+    const r = await fetch("/api/admin", { headers: { "X-Admin-Password": encodeURIComponent(value) } });
+    if (!r.ok) {
+      setAdmin("");
+      if (!silent) showMsg(r.status === 401 ? "管理员密码不对" : "登录失败，请重试");
+      return;
+    }
+    setAdmin(value);
+    $("password").value = "";
+    if (!silent) showMsg("登录成功", true);
+  } catch {
+    if (!silent) showMsg("登录失败，网络可能有问题，请重试");
+  }
+}
+$("loginForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const value = $("password").value.trim();
+  if (value) login(value);
+});
+$("logout").addEventListener("click", () => {
+  setAdmin("");
+  showMsg("已退出", true);
+});
+
 async function loadStats() {
   try {
     const r = await fetch("/api/stats");
@@ -303,7 +365,7 @@ async function loadFiles() {
     if (!r.ok) throw new Error();
     const files = await r.json();
     if (files.length === 0) {
-      list.innerHTML = '<p class="empty">还没有上传过文件，传一个试试吧。</p>';
+      list.innerHTML = '<p class="empty">还没有文件。</p>';
       return;
     }
     list.innerHTML = files.map((f) => {
@@ -332,9 +394,10 @@ async function uploadFile(file) {
   const form = new FormData();
   form.append("file", file);
   try {
-    const r = await fetch("/api/upload", { method: "POST", body: form });
+    const r = await fetch("/api/upload", { method: "POST", headers: authHeaders(), body: form });
     const data = await r.json();
     if (!r.ok) {
+      if (r.status === 401) setAdmin("");
       showMsg(data.error || "上传失败，请重试");
       return;
     }
@@ -385,22 +448,28 @@ list.addEventListener("click", async (e) => {
     window.open(btn.dataset.url, "_blank");
   } else if (act === "del") {
     if (!confirm("确定删除「" + btn.dataset.name + "」吗？删除后别人就打不开这个分享链接了。")) return;
-    const r = await fetch("/api/files/" + encodeURIComponent(btn.dataset.code), { method: "DELETE" });
+    const r = await fetch("/api/files/" + encodeURIComponent(btn.dataset.code), { method: "DELETE", headers: authHeaders() });
     if (r.ok) {
       showMsg("已删除", true);
       loadFiles();
       loadStats();
     } else {
-      showMsg("删除失败，请重试");
+      if (r.status === 401) setAdmin("");
+      showMsg(r.status === 401 ? "管理员密码不对，请重新登录" : "删除失败，请重试");
     }
   }
 });
 
+if (sessionStorage.getItem("adminPassword")) login(sessionStorage.getItem("adminPassword"), true);
 loadStats();
 loadFiles();
 </script>
 </body>
 </html>`;
+
+function denied(): Response {
+  return json({ error: "管理员密码不对，只有管理员能上传和删除" }, 401);
+}
 
 async function handleRequest(req: Request): Promise<Response> {
   const url = new URL(req.url);
@@ -412,6 +481,7 @@ async function handleRequest(req: Request): Promise<Response> {
       });
     }
     if (req.method === "POST" && path === "/api/upload") {
+      if (!isAdmin(req)) return denied();
       return await handleUpload(req);
     }
     if (req.method === "GET" && path === "/api/files") {
@@ -427,7 +497,11 @@ async function handleRequest(req: Request): Promise<Response> {
       }
       return await handleDownload(code);
     }
+    if (req.method === "GET" && path === "/api/admin") {
+      return isAdmin(req) ? json({ ok: true }) : denied();
+    }
     if (req.method === "DELETE" && path.startsWith("/api/files/")) {
+      if (!isAdmin(req)) return denied();
       const code = decodeURIComponent(path.slice("/api/files/".length));
       if (!code || code.includes("/")) {
         return json({ error: "链接不对" }, 400);
